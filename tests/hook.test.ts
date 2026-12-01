@@ -17,6 +17,21 @@ describe('parser.findViolation', () => {
     ['unrelated var prefix', 'FOO=bar gws drive files list'],
     ['bare gws via semicolon', 'ls ; gws drive files list'],
     ['bare gws via ||', 'false || gws drive files list'],
+    ['bare gws.exe', 'gws.exe drive files list'],
+    ['bare GWS.EXE', 'GWS.EXE drive files list'],
+    ['PowerShell env var set after gws', 'gws drive files list; $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"'],
+    ['PowerShell assignment of another var', '$env:FOO = "C:\\a"; gws drive files list'],
+    ['cmd set of another var', 'set "FOO=C:\\a" && gws drive files list'],
+    ['cmd set cleared', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=" && gws auth status'],
+    ['PowerShell set to $null', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = $null; gws auth status'],
+    [
+      'PowerShell cleared with a block comment after a valid value',
+      '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"; $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = $null <# reset account #>; gws auth status',
+    ],
+    [
+      'PowerShell cleared after a valid value',
+      '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"; $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = ""; gws auth status',
+    ],
   ])('denies (missing-env): %s', (_label, cmd) => {
     const v = findViolation(cmd)
     expect(v).not.toBeNull()
@@ -28,6 +43,12 @@ describe('parser.findViolation', () => {
     ['single-quoted tilde', "GOOGLE_WORKSPACE_CLI_CONFIG_DIR='~/.config/gws/a@b.com' gws drive files list"],
     ['env + quoted tilde', 'env GOOGLE_WORKSPACE_CLI_CONFIG_DIR="~/.config/gws/a@b.com" gws drive files list'],
     ['quoted tilde bare', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="~" gws drive files list'],
+    ['PowerShell tilde', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "~/.config/gws/a@b.com"; gws drive files list'],
+    [
+      'PowerShell backslash tilde',
+      "$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = '~\\.config\\gws\\a@b.com'; gws drive files list",
+    ],
+    ['cmd tilde', 'set GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws/a@b.com && gws drive files list'],
   ])('denies (literal-tilde): %s', (_label, cmd) => {
     const v = findViolation(cmd)
     expect(v).not.toBeNull()
@@ -41,6 +62,10 @@ describe('parser.findViolation', () => {
     ['env + --readonly', 'env GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth login --readonly'],
     ['after cd', 'cd /tmp && GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth login'],
     ['with --scopes', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth login --scopes a,b,c'],
+    ['PowerShell foreground', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"; gws auth login'],
+    ['gws.exe foreground', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"; gws.exe auth login --full'],
+    ['cmd foreground', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=C:\\a" && gws auth login'],
+    ['cmd sequential &', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=C:\\a" && gws auth login & echo done'],
   ])('denies (foreground-auth-login): %s', (_label, cmd) => {
     const v = findViolation(cmd)
     expect(v).not.toBeNull()
@@ -73,6 +98,23 @@ describe('parser.findViolation', () => {
       'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files upload some-auth-login.pdf',
     ],
     ['subcommand with login in name', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth something-else-login'],
+    [
+      'PowerShell one-liner',
+      '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\a@b.com"; gws drive files list',
+    ],
+    ['PowerShell lowercase env name', '$env:google_workspace_cli_config_dir="C:\\a"; gws.exe drive files list'],
+    [
+      'cmd quoted set',
+      'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=%USERPROFILE%\\.config\\gws\\a@b.com" && gws drive files list',
+    ],
+    ['cmd unquoted set', 'set GOOGLE_WORKSPACE_CLI_CONFIG_DIR=C:\\a&& gws drive files list'],
+    [
+      'PowerShell background auth login',
+      '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"; Start-Process -FilePath "gws" -ArgumentList @("auth","login","--full") -WindowStyle Hidden',
+    ],
+    ['env-prefixed gws.exe', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws.exe drive files list'],
+    ['gws.exe as a file name', 'ls gws.exe.bak'],
+    ['newline inside quoted data', "printf '%s\\n' 'example\n gws auth status\n'"],
   ])('allows: %s', (_label, cmd) => {
     expect(findViolation(cmd)).toBeNull()
   })

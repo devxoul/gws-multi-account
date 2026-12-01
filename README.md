@@ -90,9 +90,9 @@ The package is a standard senpi/pi package: its `package.json` `pi` manifest loa
 ## Platform support
 
 - **macOS, Linux** — both plugins work out of the box. The Claude hook runs under Node (bundled with Claude Code), the opencode plugin runs under Bun (bundled with opencode). No shell dependencies.
-- **Windows** — the opencode plugin works. The Claude Code plugin is currently **blocked by an upstream Claude Code bug** ([anthropics/claude-code#32486](https://github.com/anthropics/claude-code/issues/32486)): `${CLAUDE_PLUGIN_ROOT}` in `hooks.json` is not expanded on Windows, so the hook path never resolves. The plugin logic (parser, hook entry, skill registration) is cross-platform — the blocker is variable interpolation inside Claude Code itself, not in this package. The opencode plugin uses a different hook mechanism and is unaffected.
+- **Windows** — the opencode, TypeClaw, and omo plugins work. Besides the POSIX `VAR=value gws ...` prefix (Git Bash, WSL), the hook accepts the env var set earlier in the same command in PowerShell (`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "..."; gws ...`) and cmd (`set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=..." && gws ...`), and treats `gws.exe` as `gws`. The Claude Code plugin may not load: Claude Code did not expand `${CLAUDE_PLUGIN_ROOT}` in `hooks.json` on Windows ([anthropics/claude-code#32486](https://github.com/anthropics/claude-code/issues/32486), auto-closed as inactive without a fix), so the hook path may never resolve. That is variable interpolation inside Claude Code, not this package.
 
-CI runs the full pipeline on Ubuntu, macOS, and Windows.
+CI runs the full pipeline on Ubuntu and on native Windows.
 
 ## How it works
 
@@ -102,7 +102,7 @@ All four plugins funnel every Bash-style command through the same enforcement fu
 2. **Split into segments.** `parser.ts` splits the command on shell control operators (`;`, `&&`, `||`, `|`, `&`) and evaluates each segment independently. This is why `cd foo && gws …` requires the env var on the `gws` segment — the `cd` segment is irrelevant.
 3. **Find the real command word.** Within a segment, the parser walks past transparent prefixes: `NAME=VALUE` assignments and the `env` builtin. The first bare word is the actual command. If it isn't `gws` (word-boundary match, so `my_gws_wrapper` and `gwsfoo` don't trigger), the segment passes.
 4. **Check for foreground `gws auth login`.** If the next two non-flag positional args are `auth` then `login`, and the segment was not backgrounded (trailing `&` at the original split point), it's a violation regardless of whether the env var is set — the env var doesn't help when the real problem is the interactive callback server getting killed by the agent's command timeout. `gws auth status`, `gws auth logout`, `gws auth setup`, and background-spawned `gws auth login ... &` all pass.
-5. **Check for the env var.** If any prefix assignment sets `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`, the segment passes. Otherwise it's a violation.
+5. **Check for the env var.** If any prefix assignment sets `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`, or an earlier segment of the same command sets it with PowerShell `$env:...` or cmd `set`, the segment passes. Otherwise it's a violation.
 6. **Block with an actionable message.** Claude's hook writes a `PreToolUse` deny JSON to stdout (`permissionDecision: "deny"`) with the exact offending segment and a fix hint. opencode's hook throws with the same message, which opencode surfaces to the agent. Both messages point at `~/.config/gws/accounts.json` so the agent can pick the right account and retry; the auth-login message additionally points at the skill's background-spawn reference.
 7. **Fail open on crash.** If the parser itself throws, the Claude hook logs to stderr and exits 0 rather than bricking the user's Bash. The opencode hook inherits opencode's error surface but never swallows the user's command silently.
 

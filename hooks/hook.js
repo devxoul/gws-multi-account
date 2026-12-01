@@ -6,16 +6,32 @@ import { stdin } from "node:process";
 // packages/core/src/parser.ts
 var ENV_VAR = "GOOGLE_WORKSPACE_CLI_CONFIG_DIR";
 var ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-var GWS_WORD = /(^|[\s=])gws(\s|$)/;
+var GWS_WORD = /(^|[\s=])gws(\.exe)?(\s|$)/i;
+var GWS_COMMAND = /^gws(\.exe)?$/i;
+var POWERSHELL_ENV_ASSIGNMENT = new RegExp(`^\\$env:${ENV_VAR}\\s*=\\s*(.*)$`, "i");
+var CMD_ENV_ASSIGNMENT = new RegExp(`^set\\s+"?${ENV_VAR}=(.*)$`, "i");
+var WINDOWS_TILDE = /^["']?~([/\\"']|$)/;
+var WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i;
 var QUOTED_TILDE = /^["']~(\/|["']|$)/;
 function findViolation(command) {
   const segments = splitSegments(command);
+  let windowsEnvSet = false;
+  let windowsTildeValue = false;
+  let cmdDialect = false;
   for (const { text, backgrounded } of segments) {
+    const assignment = windowsEnvAssignment(text);
+    if (assignment) {
+      windowsEnvSet = !WINDOWS_CLEARED_VALUE.test(assignment.value);
+      windowsTildeValue = WINDOWS_TILDE.test(assignment.value);
+      if (assignment.shell === "cmd")
+        cmdDialect = true;
+      continue;
+    }
     if (!GWS_WORD.test(text))
       continue;
     const tokens = text.split(/\s+/);
-    let hasEnv = false;
-    let quotedTildeValue = false;
+    let hasEnv = windowsEnvSet;
+    let quotedTildeValue = windowsTildeValue;
     let cmdWord = null;
     let cmdIndex = -1;
     for (let i = 0;i < tokens.length; i += 1) {
@@ -35,9 +51,9 @@ function findViolation(command) {
       cmdIndex = i;
       break;
     }
-    if (cmdWord !== "gws")
+    if (cmdWord === null || !GWS_COMMAND.test(cmdWord))
       continue;
-    if (!backgrounded && isAuthLoginCall(tokens, cmdIndex)) {
+    if ((!backgrounded || cmdDialect) && isAuthLoginCall(tokens, cmdIndex)) {
       return { kind: "foreground-auth-login", segment: text };
     }
     if (!hasEnv)
@@ -50,12 +66,12 @@ function findViolation(command) {
 function buildDenyMessage(violation, pluginName) {
   const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`;
   if (violation.kind === "literal-tilde") {
-    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values, so \`gws\` will create a stray \`~/\` directory under \`$PWD\`. ` + `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. ` + tail;
+    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. ` + tail;
   }
   if (violation.kind === "foreground-auth-login") {
-    return `Foreground \`gws auth login\` blocked by ${pluginName}. ` + `\`gws auth login\` is an interactive OAuth flow that starts a localhost callback server; ` + `the agent shell's ~60s command timeout will kill it mid-flow and strand the user with a dead URL. ` + `Fix: background-spawn it and poll \`gws auth status\`. ` + `Follow the flow in \`skills/gws-multi-account/references/auth-login.md\` ` + `(tl;dr: \`${ENV_VAR}=... nohup gws auth login --full > /tmp/gws-auth/<email>.log 2>&1 & disown\`, ` + `then \`grep -oE 'https://accounts\\.google\\.com/o/oauth2/\\S+' /tmp/gws-auth/<email>.log\` to share the URL). ` + tail;
+    return `Foreground \`gws auth login\` blocked by ${pluginName}. ` + `\`gws auth login\` is an interactive OAuth flow that starts a localhost callback server; ` + `the agent shell's ~60s command timeout will kill it mid-flow and strand the user with a dead URL. ` + `Fix: background-spawn it and poll \`gws auth status\`. ` + `Follow the flow in \`skills/gws-multi-account/references/auth-login.md\` ` + `(tl;dr: \`${ENV_VAR}=... nohup gws auth login --full > /tmp/gws-auth/<email>.log 2>&1 & disown\`, ` + `then \`grep -oE 'https://accounts\\.google\\.com/o/oauth2/\\S+' /tmp/gws-auth/<email>.log\` to share the URL; ` + `on PowerShell, use the reference's \`Start-Process\` variant). ` + tail;
   }
-  return `Bare \`gws\` blocked by ${pluginName}. ` + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var. ` + tail;
+  return `Bare \`gws\` blocked by ${pluginName}. ` + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` + `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` + `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` + tail;
 }
 function splitSegments(command) {
   const out = [];
@@ -72,6 +88,15 @@ function splitSegments(command) {
   if (tail)
     out.push({ text: tail, backgrounded: false });
   return out;
+}
+function windowsEnvAssignment(segment) {
+  const powershell = POWERSHELL_ENV_ASSIGNMENT.exec(segment);
+  if (powershell)
+    return { shell: "powershell", value: powershell[1].trim() };
+  const cmd = CMD_ENV_ASSIGNMENT.exec(segment);
+  if (cmd)
+    return { shell: "cmd", value: cmd[1].trim() };
+  return null;
 }
 function isAuthLoginCall(tokens, cmdIndex) {
   const positional = [];
