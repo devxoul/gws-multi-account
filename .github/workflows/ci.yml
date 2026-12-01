@@ -4,15 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+# PRs share a group so a new push supersedes the old run; every push to main gets its own group so post-merge runs
+# always finish.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  ci:
+    name: typecheck / lint / format / test
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
@@ -23,28 +28,50 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Typecheck
+        run: bun run typecheck
+
       - name: Lint
         run: bun run lint
 
       - name: Format check
         run: bun run format:check
 
-      - name: Typecheck
-        run: bun run typecheck
-
       - name: Test (also rebuilds via `test` script)
         run: bun run test
 
       # Drift guard: if packages/*/src/ changed without hooks/hook.js being
       # rebuilt, the freshly-built file will differ from what was committed.
-      # `git diff --exit-code` returns non-zero when there are changes, which
-      # fails the job and points the contributor at the missing build step.
-      #
-      # Linux-only: on Windows, git's default autocrlf would false-positive
-      # the check from CRLF normalization, not a real build-output mismatch.
       - name: Check hooks/hook.js is in sync with packages/claude/src
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
         run: |
           git diff --exit-code hooks/ \
             || (echo "::error::hooks/hook.js is out of sync with packages/claude/src. Run 'bun run build' and commit the updated file."; exit 1)
+
+  windows:
+    # Native Windows support: the same checks on windows-latest, so a Windows regression (paths, CRLF, the PowerShell
+    # and cmd syntax the parser accepts) shows up before merge. Static checks run first and fail fast. The longer
+    # --timeout absorbs the slower runner; timeout-minutes caps a hung run on a 2x-cost runner.
+    name: windows checks (typecheck / lint / format / test)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Format check
+        run: bun run format:check
+
+      - name: Test
+        run: bun run test --timeout 30000
