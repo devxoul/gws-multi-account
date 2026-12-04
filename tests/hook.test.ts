@@ -1,12 +1,26 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
-const { findViolation, buildDenyMessage } = await import('@gws-multi-account/core')
+const { findViolation, buildDenyMessage, gwsOnPathIsAccountsWrapper } = await import('@gws-multi-account/core')
 const { addSkillsPath } = await import('../packages/opencode/src/skill-registration.js')
 const opencodeModule = await import('../packages/opencode/src/plugin.js')
 const typeclawModule = await import('../packages/typeclaw/src/plugin.js')
 const omoModule = await import('../packages/omo/src/extension.js')
+
+function createGwsDir(contents: string | null, mode = 0o755): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gws-path-'))
+  const gws = path.join(dir, 'gws')
+  if (contents === null) {
+    fs.mkdirSync(gws)
+  } else {
+    fs.writeFileSync(gws, contents)
+    fs.chmodSync(gws, mode)
+  }
+  return dir
+}
 
 describe('parser.findViolation', () => {
   test.each([
@@ -187,6 +201,234 @@ describe('parser.findViolation', () => {
   ])('allows: %s', (_label, cmd) => {
     expect(findViolation(cmd)).toBeNull()
   })
+})
+
+describe('GWS_ACCOUNT shorthand', () => {
+  test('passes when the gws-accounts wrapper is first on PATH', () => {
+    expect(findViolation('GWS_ACCOUNT=work gws drive files list', { accountsWrapper: true })).toBeNull()
+  })
+
+  test('denies when the wrapper is not on PATH', () => {
+    expect(findViolation('GWS_ACCOUNT=work gws drive files list', { accountsWrapper: false })?.kind).toBe('missing-env')
+  })
+
+  test.each([
+    'PATH=/replacement GWS_ACCOUNT=work gws drive files list',
+    'env PATH=/replacement GWS_ACCOUNT=work gws drive files list',
+  ])('denies a shorthand when the segment replaces PATH: %s', (cmd) => {
+    expect(findViolation(cmd, { accountsWrapper: true })?.kind).toBe('missing-env')
+  })
+
+  test.each([
+    'export PATH=/replacement; GWS_ACCOUNT=work gws drive files list',
+    'PATH=/replacement; GWS_ACCOUNT=work gws drive files list',
+    'source /tmp/gws-setup; GWS_ACCOUNT=work gws drive files list',
+    'gws(){ :; }; GWS_ACCOUNT=work gws drive files list',
+    'export PATH=/replacement\nGWS_ACCOUNT=work gws drive files list',
+    'export PATH=/replacement\r\nGWS_ACCOUNT=work gws drive files list',
+  ])('denies a shorthand after a same-shell segment can change gws resolution: %s', (cmd) => {
+    const violation = findViolation(cmd, { accountsWrapper: true })
+    expect(violation?.kind).toBe('missing-env')
+    expect(buildDenyMessage(violation!, 'test-plugin')).toContain(
+      'an earlier command segment could change which `gws` will run',
+    )
+  })
+
+  test('allows a multi-line script that only prints a shorthand example', () => {
+    expect(
+      findViolation("export PATH=/replacement\nprintf '%s\\n' 'Run GWS_ACCOUNT=work gws auth status'", {
+        accountsWrapper: false,
+      }),
+    ).toBeNull()
+  })
+
+  test('allows a shorthand with a quoted newline argument', () => {
+    expect(
+      findViolation('GWS_ACCOUNT=work gws drive files list --query "line\nbreak"', { accountsWrapper: true }),
+    ).toBeNull()
+  })
+
+  test('allows a shorthand after cd when the hook PATH has only absolute entries', () => {
+    const previousPath = process.env.PATH
+    process.env.PATH = '/absolute'
+    try {
+      expect(findViolation('cd /repo && GWS_ACCOUNT=work gws drive files list', { accountsWrapper: true })).toBeNull()
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH
+      else process.env.PATH = previousPath
+    }
+  })
+
+  test.each([
+    'GWS_ACCOUNT= gws drive files list',
+    'GWS_ACCOUNT="" gws drive files list',
+    "GWS_ACCOUNT='' gws drive files list",
+    'GWS_ACCOUNT=$ACCOUNT gws drive files list',
+    'GWS_ACCOUNT=work GWS_ACCOUNT= gws drive files list',
+  ])('a GWS_ACCOUNT that may be empty does not count: %s', (cmd) => {
+    expect(findViolation(cmd, { accountsWrapper: true })?.kind).toBe('missing-env')
+  })
+
+  test.each([
+    'GWS_ACCOUNT="work@example.com" gws drive files list',
+    'GWS_ACCOUNT= GWS_ACCOUNT=work gws drive files list',
+  ])('a statically non-empty final GWS_ACCOUNT counts: %s', (cmd) => {
+    expect(findViolation(cmd, { accountsWrapper: true })).toBeNull()
+  })
+
+  test.each(['GWS_ACCOUNT=work gws.exe drive files list', 'GWS_ACCOUNT=work GWS drive files list'])(
+    'credits the shorthand only for the exact command name the probe checks: %s',
+    (cmd) => {
+      expect(findViolation(cmd, { accountsWrapper: true })?.kind).toBe('missing-env')
+    },
+  )
+
+  test.each(['GOOGLE_WORKSPACE_CLI_TOKEN', 'GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE'])(
+    'denies a shorthand while %s is set in the environment',
+    (name) => {
+      process.env[name] = 'set'
+      try {
+        const violation = findViolation('GWS_ACCOUNT=work gws drive files list', { accountsWrapper: true })
+        expect(violation?.kind).toBe('missing-env')
+        expect(buildDenyMessage(violation!, 'test-plugin')).toContain('gws-accounts then skips account selection')
+      } finally {
+        delete process.env[name]
+      }
+    },
+  )
+
+  test.each([
+    'GOOGLE_WORKSPACE_CLI_TOKEN=x GWS_ACCOUNT=work gws drive files list',
+    'GWS_ACCOUNT=work GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE=$CREDS gws drive files list',
+    'env GOOGLE_WORKSPACE_CLI_TOKEN= GWS_ACCOUNT=work gws drive files list',
+  ])('denies a shorthand when the command prefix sets direct credentials: %s', (cmd) => {
+    const violation = findViolation(cmd, { accountsWrapper: true })
+    expect(violation?.kind).toBe('missing-env')
+    expect(buildDenyMessage(violation!, 'test-plugin')).toContain('gws-accounts then skips account selection')
+  })
+
+  test('denies a shorthand while the config dir is inherited from the environment', () => {
+    process.env.GOOGLE_WORKSPACE_CLI_CONFIG_DIR = '/elsewhere'
+    try {
+      const violation = findViolation('GWS_ACCOUNT=work gws drive files list', { accountsWrapper: true })
+      expect(violation?.kind).toBe('missing-env')
+      expect(buildDenyMessage(violation!, 'test-plugin')).toContain(
+        '`GWS_ACCOUNT` does not count while `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` is already set in the environment',
+      )
+    } finally {
+      delete process.env.GOOGLE_WORKSPACE_CLI_CONFIG_DIR
+    }
+  })
+
+  test('foreground auth login is still denied', () => {
+    expect(findViolation('GWS_ACCOUNT=work gws auth login', { accountsWrapper: true })?.kind).toBe(
+      'foreground-auth-login',
+    )
+  })
+
+  test.each(['gws drive files list', 'GWS_ACCOUNT= gws drive files list'])(
+    'a denial without the shorthand keeps the original message: %s',
+    (cmd) => {
+      expect(buildDenyMessage(findViolation(cmd, { accountsWrapper: true })!, 'test-plugin')).toBe(
+        buildDenyMessage({ kind: 'missing-env', segment: cmd }, 'test-plugin'),
+      )
+    },
+  )
+
+  test('a denied shorthand says why it did not count', () => {
+    const violation = findViolation('GWS_ACCOUNT=work gws drive files list', { accountsWrapper: false })!
+    expect(buildDenyMessage(violation, 'test-plugin')).toContain(
+      "`GWS_ACCOUNT` counts only when the first executable `gws` on the hook's PATH is the gws-accounts wrapper, reached through absolute PATH entries, and it is not. ",
+    )
+  })
+})
+
+describe('gwsOnPathIsAccountsWrapper', () => {
+  const WRAPPER = '#!/usr/bin/env bash\n# gws-accounts-wrapper: test\n'
+  const REAL = '#!/usr/bin/env node\n'
+  const dirs: string[] = []
+
+  // A PATH entry holding a `gws` file with these contents and mode, or a
+  // directory named `gws` when contents is null.
+  function gwsDir(contents: string | null, mode = 0o755): string {
+    const dir = createGwsDir(contents, mode)
+    dirs.push(dir)
+    return dir
+  }
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const onPath = (...entries: string[]) => gwsOnPathIsAccountsWrapper(entries.join(path.delimiter))
+
+  test.skipIf(process.platform === 'win32')('detects the wrapper by its marker, first gws on PATH only', () => {
+    const wrapperDir = gwsDir(WRAPPER)
+    const realDir = gwsDir(REAL)
+    expect(onPath(wrapperDir, realDir)).toBe(true)
+    expect(onPath(realDir, wrapperDir)).toBe(false)
+  })
+
+  test.skipIf(process.platform === 'win32')('uses the hook process PATH when options are omitted', () => {
+    const previousPath = process.env.PATH
+    process.env.PATH = gwsDir(WRAPPER)
+    try {
+      expect(findViolation('GWS_ACCOUNT=work gws drive files list')).toBeNull()
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH
+      else process.env.PATH = previousPath
+    }
+  })
+
+  // The command may run in a different directory than the hook (opencode's
+  // workdir), so a relative or empty entry makes the resolved gws unknown.
+  test.skipIf(process.platform === 'win32')('fails closed on a relative or empty PATH entry', () => {
+    const previousCwd = process.cwd()
+    const wrapperDir = gwsDir(WRAPPER)
+    try {
+      process.chdir(wrapperDir)
+      expect(gwsOnPathIsAccountsWrapper('')).toBe(false)
+      expect(onPath('.', wrapperDir)).toBe(false)
+      expect(onPath('bin', wrapperDir)).toBe(false)
+    } finally {
+      process.chdir(previousCwd)
+    }
+  })
+
+  // `<link>/..` is the symlink target's parent for the shell, not the
+  // directory holding the link.
+  test.skipIf(process.platform === 'win32')('resolves `..` after a symlink as the shell does', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gws-link-'))
+    dirs.push(root)
+    fs.mkdirSync(path.join(root, 'target', 'deep'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'target', 'gws'), WRAPPER, { mode: 0o755 })
+    fs.writeFileSync(path.join(root, 'gws'), REAL, { mode: 0o755 })
+    fs.symlinkSync(path.join(root, 'target', 'deep'), path.join(root, 'link'))
+    expect(gwsOnPathIsAccountsWrapper(`${root}/link/..`)).toBe(true)
+  })
+
+  test.skipIf(process.platform !== 'win32')('fails closed on Windows because PATHEXT is not modelled', () => {
+    expect(onPath(gwsDir(WRAPPER))).toBe(false)
+  })
+
+  test.skipIf(process.platform === 'win32')('skips a directory named gws, as the shell does', () => {
+    expect(onPath(gwsDir(null), gwsDir(WRAPPER))).toBe(true)
+    expect(onPath(gwsDir(null), gwsDir(REAL))).toBe(false)
+  })
+
+  // Windows has no execute bit: Node treats X_OK as F_OK there.
+  test.skipIf(process.platform === 'win32')('skips a gws that is not executable, as the shell does', () => {
+    expect(onPath(gwsDir(WRAPPER, 0o644), gwsDir(REAL))).toBe(false)
+    expect(onPath(gwsDir(REAL, 0o644), gwsDir(WRAPPER))).toBe(true)
+  })
+
+  // Root reads any file, so the unreadable case only exists for other users.
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an executable gws whose marker cannot be read is not the wrapper',
+    () => {
+      expect(onPath(gwsDir(WRAPPER, 0o111), gwsDir(WRAPPER))).toBe(false)
+    },
+  )
 })
 
 describe('parser.buildDenyMessage', () => {
@@ -498,6 +740,16 @@ describe('opencode skill registration', () => {
 describe('claude code hook (smoke)', () => {
   const hookPath = path.resolve(import.meta.dir, '..', 'hooks', 'hook.js')
 
+  const nodePath = spawnSync('node', ['-p', 'process.execPath'], { encoding: 'utf8' }).stdout.trim()
+
+  function runHook(command: string, pathEnv: string) {
+    return spawnSync(nodePath, [hookPath], {
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
+      encoding: 'utf8',
+      env: { ...process.env, PATH: pathEnv },
+    })
+  }
+
   test('denies bare gws', () => {
     const result = spawnSync('node', [hookPath], {
       input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gws x' } }),
@@ -546,6 +798,76 @@ describe('claude code hook (smoke)', () => {
       encoding: 'utf8',
     })
     expect((result.stdout ?? '').trim()).toBe('')
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'allows GWS_ACCOUNT shorthand when the hook process PATH finds the wrapper',
+    () => {
+      const wrapperDir = createGwsDir('#!/usr/bin/env bash\n# gws-accounts-wrapper: test\n')
+      try {
+        const result = runHook('GWS_ACCOUNT=work gws x', wrapperDir)
+        expect(result.status).toBe(0)
+        expect((result.stdout ?? '').trim()).toBe('')
+      } finally {
+        fs.rmSync(wrapperDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each([
+    'export PATH=/replacement; GWS_ACCOUNT=work gws x',
+    'PATH=/replacement; GWS_ACCOUNT=work gws x',
+    'source /tmp/gws-setup; GWS_ACCOUNT=work gws x',
+    'gws(){ :; }; GWS_ACCOUNT=work gws x',
+    'export PATH=/replacement\nGWS_ACCOUNT=work gws x',
+  ])('denies shorthand after a same-shell segment can change gws resolution: %s', (command) => {
+    const wrapperDir = createGwsDir('#!/usr/bin/env bash\n# gws-accounts-wrapper: test\n')
+    try {
+      const result = runHook(command, wrapperDir)
+      expect(result.status).toBe(0)
+      expect((result.stdout ?? '').trim()).toContain('"permissionDecision":"deny"')
+      expect((result.stdout ?? '').trim()).toContain('an earlier command segment could change which `gws` will run')
+    } finally {
+      fs.rmSync(wrapperDir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')('allows shorthand with a quoted newline argument', () => {
+    const wrapperDir = createGwsDir('#!/usr/bin/env bash\n# gws-accounts-wrapper: test\n')
+    try {
+      const result = runHook('GWS_ACCOUNT=work gws x "line\nbreak"', wrapperDir)
+      expect(result.status).toBe(0)
+      expect((result.stdout ?? '').trim()).toBe('')
+    } finally {
+      fs.rmSync(wrapperDir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')(
+    'allows shorthand after cd when the hook PATH has only absolute entries',
+    () => {
+      const wrapperDir = createGwsDir('#!/usr/bin/env bash\n# gws-accounts-wrapper: test\n')
+      try {
+        const result = runHook('cd /repo && GWS_ACCOUNT=work gws x', wrapperDir)
+        expect(result.status).toBe(0)
+        expect((result.stdout ?? '').trim()).toBe('')
+      } finally {
+        fs.rmSync(wrapperDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test('denies GWS_ACCOUNT shorthand when the hook process PATH lacks the wrapper', () => {
+    const gwsDir = createGwsDir('#!/usr/bin/env node\n')
+    try {
+      const result = runHook('GWS_ACCOUNT=work gws x', gwsDir)
+      const out = (result.stdout ?? '').trim()
+      expect(result.status).toBe(0)
+      expect(out).toContain('"permissionDecision":"deny"')
+      expect(out).toContain("the first executable `gws` on the hook's PATH")
+    } finally {
+      fs.rmSync(gwsDir, { recursive: true, force: true })
+    }
   })
 
   test('allows env-prefixed gws on a second line', () => {

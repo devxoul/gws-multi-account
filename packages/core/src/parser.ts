@@ -1,4 +1,14 @@
+import { accessSync, closeSync, constants, openSync, readSync, statSync } from 'node:fs'
+import { delimiter, isAbsolute } from 'node:path'
+
 export const ENV_VAR = 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR'
+export const ACCOUNT_VAR = 'GWS_ACCOUNT'
+const ACCOUNTS_WRAPPER_MARKER = 'gws-accounts-wrapper'
+
+// A GWS_ACCOUNT value counts only when it is statically non-empty: a plain
+// word, optionally quoted. `GWS_ACCOUNT=""` or `GWS_ACCOUNT=$X` may hand the
+// wrapper an empty account.
+const STATIC_ACCOUNT = /^(["']?)[\w.@+-]+\1$/
 
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/
 
@@ -31,9 +41,68 @@ const QUOTED_TILDE = /^["']~(\/|["']|$)/
 
 export type ViolationKind = 'missing-env' | 'literal-tilde' | 'foreground-auth-login' | 'ambiguous-heredoc'
 
+// Why a GWS_ACCOUNT shorthand on a denied segment did not count.
+export type AccountShorthandReason =
+  | 'no-wrapper'
+  | 'path-assignment'
+  | 'path-uncertain'
+  | 'inherited-config-dir'
+  | 'direct-credentials'
+
+const DIRECT_CREDENTIAL_VARS = ['GOOGLE_WORKSPACE_CLI_TOKEN', 'GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE']
+
 export interface Violation {
   kind: ViolationKind
   segment: string
+  accountShorthand?: AccountShorthandReason
+}
+
+export interface FindViolationOptions {
+  // Whether the first executable gws on the hook's PATH is the gws-accounts
+  // wrapper. Computed once per call and only when needed, if not given.
+  accountsWrapper?: boolean
+}
+
+// gws-accounts (github.com/sjawhar/gws-accounts) is a wrapper that turns
+// GWS_ACCOUNT=<name> into GOOGLE_WORKSPACE_CLI_CONFIG_DIR. Real gws ignores
+// GWS_ACCOUNT, so the shorthand counts only when the first executable regular
+// file named gws on the hook's PATH is that wrapper, which carries its marker
+// in its first 512 bytes.
+export function gwsOnPathIsAccountsWrapper(pathEnv: string = process.env.PATH ?? ''): boolean {
+  if (process.platform === 'win32') return false
+  for (const dir of pathEnv.split(delimiter)) {
+    // The shell resolves a relative or empty entry against the command's
+    // working directory, which can differ from the hook's (opencode has a
+    // separate workdir), so the hook cannot tell which gws would run.
+    if (!isAbsolute(dir)) return false
+    // Appended as is: path.join would collapse `..` lexically, which differs
+    // from the shell's lookup when an earlier component is a symlink.
+    const candidate = `${dir}/gws`
+    try {
+      if (!statSync(candidate).isFile()) continue
+      accessSync(candidate, constants.X_OK)
+    } catch {
+      continue
+    }
+    // This is the gws the shell runs: it is the wrapper only if its marker
+    // can be read.
+    let fd: number
+    try {
+      fd = openSync(candidate, 'r')
+    } catch {
+      return false
+    }
+    try {
+      const buf = Buffer.alloc(512)
+      const n = readSync(fd, buf, 0, 512, 0)
+      return buf.subarray(0, n).toString('latin1').includes(ACCOUNTS_WRAPPER_MARKER)
+    } catch {
+      return false
+    } finally {
+      closeSync(fd)
+    }
+  }
+  return false
 }
 
 // The command runs in a shell this hook can't identify (Bash, PowerShell or
@@ -41,18 +110,25 @@ export interface Violation {
 // check the plain split on control operators that ignores quotes and escapes:
 // it keeps PowerShell and cmd boundaries that Bash escaping would hide (e.g.
 // `cd C:\dir\; gws ...`). A command passes only when both readings allow it.
-export function findViolation(command: string): Violation | null {
-  return checkSegments(splitSegments(command)) ?? checkSegments(splitOnOperators(command, false))
+export function findViolation(command: string, options: FindViolationOptions = {}): Violation | null {
+  return checkSegments(splitSegments(command), options) ?? checkSegments(splitOnOperators(command, false), options)
 }
 
-function checkSegments(segments: Segment[]): Violation | null {
+function checkSegments(segments: Segment[], options: FindViolationOptions): Violation | null {
   let windowsEnvSet = false
   let windowsTildeValue = false
   // In cmd, `&` runs the next command after the previous one finishes; it
   // never backgrounds anything.
   let cmdDialect = false
-  for (const { text, backgrounded, mayBeData, ambiguous } of segments) {
+  let accountsWrapper = options.accountsWrapper
+  // The probe only sees the hook's PATH. Any earlier same-shell command other
+  // than a plain `cd`/`pushd` could change PATH or redefine `gws`.
+  let gwsResolutionIsStable = true
+  for (const { text, backgrounded, separator, mayBeData, ambiguous } of segments) {
     if (ambiguous) return { kind: 'ambiguous-heredoc', segment: text }
+    const resolutionWasStable = gwsResolutionIsStable
+    if (runsInSameShell(separator) && !isPlainDirectoryChange(text)) gwsResolutionIsStable = false
+
     const assignment = windowsEnvAssignment(text)
     if (assignment) {
       if (mayBeData) continue
@@ -70,6 +146,9 @@ function checkSegments(segments: Segment[]): Violation | null {
     // required env var — this keeps `echo gws` and `grep gws` working.
     const tokens = text.split(/\s+/)
     let hasEnv = windowsEnvSet
+    let hasAccount = false
+    let hasPathAssignment = false
+    let hasDirectCredentials = false
     let quotedTildeValue = windowsTildeValue
     let cmdWord: string | null = null
     let cmdIndex = -1
@@ -81,6 +160,18 @@ function checkSegments(segments: Segment[]): Violation | null {
         hasEnv = true
         const value = tok.slice(ENV_VAR.length + 1)
         if (QUOTED_TILDE.test(value)) quotedTildeValue = true
+        continue
+      }
+      if (tok.startsWith(`${ACCOUNT_VAR}=`)) {
+        hasAccount = STATIC_ACCOUNT.test(tok.slice(ACCOUNT_VAR.length + 1))
+        continue
+      }
+      if (tok.startsWith('PATH=')) {
+        hasPathAssignment = true
+        continue
+      }
+      if (DIRECT_CREDENTIAL_VARS.some((name) => tok.startsWith(`${name}=`))) {
+        hasDirectCredentials = true
         continue
       }
       if (ENV_ASSIGNMENT.test(tok)) continue
@@ -102,10 +193,45 @@ function checkSegments(segments: Segment[]): Violation | null {
       return { kind: 'foreground-auth-login', segment: text }
     }
 
-    if (!hasEnv) return { kind: 'missing-env', segment: text }
+    if (!hasEnv) {
+      // The probe only verifies a file named exactly `gws`, not `gws.exe`.
+      if (!hasAccount || cmdWord !== 'gws') return { kind: 'missing-env', segment: text }
+      const reason = accountShorthandRejection(hasPathAssignment, hasDirectCredentials, resolutionWasStable, () => {
+        accountsWrapper ??= gwsOnPathIsAccountsWrapper()
+        return accountsWrapper
+      })
+      if (reason) return { kind: 'missing-env', segment: text, accountShorthand: reason }
+    }
     if (quotedTildeValue) return { kind: 'literal-tilde', segment: text }
   }
   return null
+}
+
+function accountShorthandRejection(
+  hasPathAssignment: boolean,
+  hasDirectCredentials: boolean,
+  resolutionIsStable: boolean,
+  isAccountsWrapper: () => boolean,
+): AccountShorthandReason | null {
+  if (hasPathAssignment) return 'path-assignment'
+  if (!resolutionIsStable) return 'path-uncertain'
+  // gws-accounts passes an inherited config dir through untouched when it is
+  // not one of the registered accounts, ignoring GWS_ACCOUNT.
+  if (process.env[ENV_VAR]) return 'inherited-config-dir'
+  // gws-accounts hands off to gws before reading GWS_ACCOUNT when direct
+  // credentials are set.
+  if (hasDirectCredentials || DIRECT_CREDENTIAL_VARS.some((name) => process.env[name])) return 'direct-credentials'
+  if (!isAccountsWrapper()) return 'no-wrapper'
+  return null
+}
+
+function runsInSameShell(separator: string | null): boolean {
+  return separator !== null && separator !== '|' && separator !== '&'
+}
+
+function isPlainDirectoryChange(text: string): boolean {
+  const tokens = text.split(/\s+/)
+  return (tokens[0] === 'cd' || tokens[0] === 'pushd') && tokens.length <= 2
 }
 
 export function buildDenyMessage(violation: Violation, pluginName: string): string {
@@ -148,6 +274,7 @@ export function buildDenyMessage(violation: Violation, pluginName: string): stri
     `Bare \`gws\` blocked by ${pluginName}. ` +
     `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` +
     `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` +
+    (violation.accountShorthand ? ACCOUNT_SHORTHAND_REASONS[violation.accountShorthand] : '') +
     `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` +
     `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` +
     `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` +
@@ -163,6 +290,16 @@ interface Segment {
   mayBeData?: boolean
   // Set when the scanner can't tell how the command splits around `gws`.
   ambiguous?: boolean
+  // The operator or line ending that ended the segment, null for the last.
+  separator: string | null
+}
+
+const ACCOUNT_SHORTHAND_REASONS: Record<AccountShorthandReason, string> = {
+  'no-wrapper': `\`${ACCOUNT_VAR}\` counts only when the first executable \`gws\` on the hook's PATH is the gws-accounts wrapper, reached through absolute PATH entries, and it is not. `,
+  'path-assignment': `\`${ACCOUNT_VAR}\` does not count when the same command segment assigns \`PATH\`, because the hook can only verify the first executable \`gws\` on the hook's PATH. `,
+  'path-uncertain': `\`${ACCOUNT_VAR}\` does not count because an earlier command segment could change which \`gws\` will run. `,
+  'inherited-config-dir': `\`${ACCOUNT_VAR}\` does not count while \`${ENV_VAR}\` is already set in the environment, because gws-accounts may pass it through instead. `,
+  'direct-credentials': `\`${ACCOUNT_VAR}\` does not count while ${DIRECT_CREDENTIAL_VARS.map((name) => `\`${name}\``).join(' or ')} is set in the environment, because gws-accounts then skips account selection. `,
 }
 
 // Split on unquoted shell control operators (`;`, `&&`, `||`, `|`, `&`) and
@@ -220,7 +357,7 @@ function splitSegments(command: string): Segment[] {
 
     if (width > 0) {
       const text = current.trim()
-      if (text) out.push({ text, backgrounded })
+      if (text) out.push({ text, backgrounded, separator: command.slice(i, i + width) })
       current = ''
       wordStart = true
       i += width - 1
@@ -274,7 +411,7 @@ function splitSegments(command: string): Segment[] {
 
   if (quote) return splitOnOperators(command)
   const tail = current.trim()
-  if (tail) out.push({ text: tail, backgrounded: false })
+  if (tail) out.push({ text: tail, backgrounded: false, separator: null })
   return out
 }
 
@@ -292,7 +429,7 @@ function skipContinuations(command: string, index: number): number {
 function splitHeredocCommand(command: string): Segment[] {
   const continuation = /(?<!\\)((?:\\\\)*)\\\n/g
   if (continuation.test(command) && GWS_WORD.test(command.replace(continuation, '$1') + '\n' + command)) {
-    return [{ text: command.trim(), backgrounded: false, ambiguous: true }]
+    return [{ text: command.trim(), backgrounded: false, separator: null, ambiguous: true }]
   }
   return splitOnOperators(command).map((segment) => ({ ...segment, mayBeData: true }))
 }
@@ -304,11 +441,11 @@ function splitOnOperators(command: string, lineEndings = true): Segment[] {
   let match: RegExpExecArray | null
   while ((match = re.exec(command)) !== null) {
     const text = command.slice(last, match.index).trim()
-    if (text) out.push({ text, backgrounded: match[0] === '&' })
+    if (text) out.push({ text, backgrounded: match[0] === '&', separator: match[0] })
     last = match.index + match[0].length
   }
   const tail = command.slice(last).trim()
-  if (tail) out.push({ text: tail, backgrounded: false })
+  if (tail) out.push({ text: tail, backgrounded: false, separator: null })
   return out
 }
 
