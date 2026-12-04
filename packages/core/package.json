@@ -1,6 +1,6 @@
 {
   "name": "@gws-multi-account/core",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Shared gws-multi-account enforcement logic (findViolation, buildDenyMessage). Internal workspace package, not published.",
   "private": true,
   "license": "MIT",

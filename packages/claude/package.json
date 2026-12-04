@@ -1,6 +1,6 @@
 {
   "name": "@gws-multi-account/claude",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Claude Code PreToolUse hook entry. Built to the repo-root hooks/ for the .claude-plugin marketplace (git clone). Internal workspace package, not published.",
   "private": true,
   "license": "MIT",
