@@ -29,23 +29,33 @@ const WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i
 // `"~"`, `"~/..."`, `'~'`, `'~/...'`.
 const QUOTED_TILDE = /^["']~(\/|["']|$)/
 
-export type ViolationKind = 'missing-env' | 'literal-tilde' | 'foreground-auth-login'
+export type ViolationKind = 'missing-env' | 'literal-tilde' | 'foreground-auth-login' | 'ambiguous-heredoc'
 
 export interface Violation {
   kind: ViolationKind
   segment: string
 }
 
+// The command runs in a shell this hook can't identify (Bash, PowerShell or
+// cmd), and the scanner is not a full parser. Besides the Bash-aware scan,
+// check the plain split on control operators that ignores quotes and escapes:
+// it keeps PowerShell and cmd boundaries that Bash escaping would hide (e.g.
+// `cd C:\dir\; gws ...`). A command passes only when both readings allow it.
 export function findViolation(command: string): Violation | null {
-  const segments = splitSegments(command)
+  return checkSegments(splitSegments(command)) ?? checkSegments(splitOnOperators(command, false))
+}
+
+function checkSegments(segments: Segment[]): Violation | null {
   let windowsEnvSet = false
   let windowsTildeValue = false
   // In cmd, `&` runs the next command after the previous one finishes; it
   // never backgrounds anything.
   let cmdDialect = false
-  for (const { text, backgrounded } of segments) {
+  for (const { text, backgrounded, mayBeData, ambiguous } of segments) {
+    if (ambiguous) return { kind: 'ambiguous-heredoc', segment: text }
     const assignment = windowsEnvAssignment(text)
     if (assignment) {
+      if (mayBeData) continue
       windowsEnvSet = !WINDOWS_CLEARED_VALUE.test(assignment.value)
       windowsTildeValue = WINDOWS_TILDE.test(assignment.value)
       if (assignment.shell === 'cmd') cmdDialect = true
@@ -101,6 +111,15 @@ export function findViolation(command: string): Violation | null {
 export function buildDenyMessage(violation: Violation, pluginName: string): string {
   const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`
 
+  if (violation.kind === 'ambiguous-heredoc') {
+    return (
+      `\`gws\` in a command with both a heredoc and a backslash line continuation blocked by ${pluginName}. ` +
+      `The hook can't tell where the heredoc ends or which line continuations apply, so it can't verify the \`gws\` invocation. ` +
+      `Fix: put each \`gws\` command on one line, or run it in a separate command from the heredoc. ` +
+      tail
+    )
+  }
+
   if (violation.kind === 'literal-tilde') {
     return (
       `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` +
@@ -139,21 +158,148 @@ export function buildDenyMessage(violation: Violation, pluginName: string): stri
 interface Segment {
   text: string
   backgrounded: boolean
+  // Set when the segment may be heredoc data rather than a command. It is
+  // still checked, but must not change state for later segments.
+  mayBeData?: boolean
+  // Set when the scanner can't tell how the command splits around `gws`.
+  ambiguous?: boolean
 }
 
-// Split on shell control operators (`;`, `&&`, `||`, `|`, `&`) so each
-// logical segment is evaluated independently. Without this, `cd foo && gws`
-// would falsely pass: the env assignment must live on the same segment as
-// the `gws` call. Regex order matters — `&&` and `||` must match before
-// the single-char `&` and `|`.
+// Split on unquoted shell control operators (`;`, `&&`, `||`, `|`, `&`) and
+// line endings (LF, CRLF, CR) so each logical segment is evaluated
+// independently. Without this, `cd foo && gws` or `true\ngws` would falsely
+// pass: the env assignment must live on the same segment as the `gws` call.
 //
 // A bare `&` (not `&&`) that terminates a segment means that segment was
 // run in the background. Track which split produced each segment so the
 // foreground-auth-login check can skip legitimate background spawns like
 // `nohup gws auth login ... &`.
+//
+// This is deliberately not a full shell parser. Backslash-LF continuations
+// are joined (backslash-CR only escapes the CR, as in Bash), quoted newlines
+// stay in their argument, and `#` starts a comment only at the start of a
+// word. A comment hides quotes and continuations but still splits on
+// operators, since cmd has no `#` comments.
+//
+// When the scanner can't follow the shell, it falls back to splitting on
+// operators and line endings alone, ignoring quotes: for a command that ends
+// inside a quote, and for any heredoc, whose body boundaries depend on
+// delimiter quoting and continuation rules this scanner does not model. Every
+// heredoc line is then checked, so an apparent bare `gws` line in a body is
+// denied, but none of them may change state for later segments.
 function splitSegments(command: string): Segment[] {
   const out: Segment[] = []
-  const re = /&&|\|\||;|\||&/g
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let comment = false
+  let wordStart = true
+
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]!
+    const next = command[i + 1]
+
+    if (quote) {
+      current += char
+      if (char === quote) quote = null
+      else if (char === '\\' && quote === '"' && next !== undefined) current += command[++i]
+      continue
+    }
+
+    let width = 0
+    let backgrounded = false
+    if (char === '&') {
+      width = next === '&' ? 2 : 1
+      backgrounded = width === 1
+    } else if (char === '|') {
+      width = next === '|' ? 2 : 1
+    } else if (char === ';') {
+      width = 1
+    } else if (char === '\n' || char === '\r') {
+      width = char === '\r' && next === '\n' ? 2 : 1
+    }
+
+    if (width > 0) {
+      const text = current.trim()
+      if (text) out.push({ text, backgrounded })
+      current = ''
+      wordStart = true
+      i += width - 1
+      if (char === '\n' || char === '\r') comment = false
+      continue
+    }
+
+    if (comment) {
+      current += char
+      continue
+    }
+
+    if (char === '\\') {
+      if (next === '\n') {
+        i += 1
+        continue
+      }
+      current += char
+      if (next !== undefined) current += command[++i]
+      wordStart = false
+      continue
+    }
+    if (char === "'" || char === '"') {
+      quote = char
+      current += char
+      wordStart = false
+      continue
+    }
+    if (char === '#' && wordStart) {
+      comment = true
+      current += char
+      continue
+    }
+    if (char === '<') {
+      const second = skipContinuations(command, i + 1)
+      if (command[second] === '<') {
+        const third = skipContinuations(command, second + 1)
+        if (command[third] === '<') {
+          current += '<<<'
+          i = third
+          wordStart = true
+          continue
+        }
+        return splitHeredocCommand(command)
+      }
+    }
+
+    current += char
+    wordStart = /\s|[()<>]/.test(char)
+  }
+
+  if (quote) return splitOnOperators(command)
+  const tail = current.trim()
+  if (tail) out.push({ text: tail, backgrounded: false })
+  return out
+}
+
+function skipContinuations(command: string, index: number): number {
+  while (command[index] === '\\' && command[index + 1] === '\n') index += 2
+  return index
+}
+
+// Without parsing the heredoc it is unknown where its body ends. Without
+// continuations, the physical lines are exactly the lines the shell reads,
+// so check each one, without quote tracking so heredoc data can't change how
+// later lines are read. With a backslash-LF continuation it is also unknown
+// which lines join (not in quoted heredoc bodies or comments, everywhere
+// else), so a command that also mentions `gws` is rejected as ambiguous.
+function splitHeredocCommand(command: string): Segment[] {
+  const continuation = /(?<!\\)((?:\\\\)*)\\\n/g
+  if (continuation.test(command) && GWS_WORD.test(command.replace(continuation, '$1') + '\n' + command)) {
+    return [{ text: command.trim(), backgrounded: false, ambiguous: true }]
+  }
+  return splitOnOperators(command).map((segment) => ({ ...segment, mayBeData: true }))
+}
+
+function splitOnOperators(command: string, lineEndings = true): Segment[] {
+  const out: Segment[] = []
+  const re = lineEndings ? /&&|\|\||;|\||&|\r\n|\n|\r/g : /&&|\|\||;|\||&/g
   let last = 0
   let match: RegExpExecArray | null
   while ((match = re.exec(command)) !== null) {

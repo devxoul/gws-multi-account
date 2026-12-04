@@ -14,13 +14,19 @@ var WINDOWS_TILDE = /^["']?~([/\\"']|$)/;
 var WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i;
 var QUOTED_TILDE = /^["']~(\/|["']|$)/;
 function findViolation(command) {
-  const segments = splitSegments(command);
+  return checkSegments(splitSegments(command)) ?? checkSegments(splitOnOperators(command, false));
+}
+function checkSegments(segments) {
   let windowsEnvSet = false;
   let windowsTildeValue = false;
   let cmdDialect = false;
-  for (const { text, backgrounded } of segments) {
+  for (const { text, backgrounded, mayBeData, ambiguous } of segments) {
+    if (ambiguous)
+      return { kind: "ambiguous-heredoc", segment: text };
     const assignment = windowsEnvAssignment(text);
     if (assignment) {
+      if (mayBeData)
+        continue;
       windowsEnvSet = !WINDOWS_CLEARED_VALUE.test(assignment.value);
       windowsTildeValue = WINDOWS_TILDE.test(assignment.value);
       if (assignment.shell === "cmd")
@@ -65,6 +71,9 @@ function findViolation(command) {
 }
 function buildDenyMessage(violation, pluginName) {
   const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`;
+  if (violation.kind === "ambiguous-heredoc") {
+    return `\`gws\` in a command with both a heredoc and a backslash line continuation blocked by ${pluginName}. ` + `The hook can't tell where the heredoc ends or which line continuations apply, so it can't verify the \`gws\` invocation. ` + `Fix: put each \`gws\` command on one line, or run it in a separate command from the heredoc. ` + tail;
+  }
   if (violation.kind === "literal-tilde") {
     return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. ` + tail;
   }
@@ -75,7 +84,114 @@ function buildDenyMessage(violation, pluginName) {
 }
 function splitSegments(command) {
   const out = [];
-  const re = /&&|\|\||;|\||&/g;
+  let current = "";
+  let quote = null;
+  let comment = false;
+  let wordStart = true;
+  for (let i = 0;i < command.length; i += 1) {
+    const char = command[i];
+    const next = command[i + 1];
+    if (quote) {
+      current += char;
+      if (char === quote)
+        quote = null;
+      else if (char === "\\" && quote === '"' && next !== undefined)
+        current += command[++i];
+      continue;
+    }
+    let width = 0;
+    let backgrounded = false;
+    if (char === "&") {
+      width = next === "&" ? 2 : 1;
+      backgrounded = width === 1;
+    } else if (char === "|") {
+      width = next === "|" ? 2 : 1;
+    } else if (char === ";") {
+      width = 1;
+    } else if (char === `
+` || char === "\r") {
+      width = char === "\r" && next === `
+` ? 2 : 1;
+    }
+    if (width > 0) {
+      const text = current.trim();
+      if (text)
+        out.push({ text, backgrounded });
+      current = "";
+      wordStart = true;
+      i += width - 1;
+      if (char === `
+` || char === "\r")
+        comment = false;
+      continue;
+    }
+    if (comment) {
+      current += char;
+      continue;
+    }
+    if (char === "\\") {
+      if (next === `
+`) {
+        i += 1;
+        continue;
+      }
+      current += char;
+      if (next !== undefined)
+        current += command[++i];
+      wordStart = false;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      wordStart = false;
+      continue;
+    }
+    if (char === "#" && wordStart) {
+      comment = true;
+      current += char;
+      continue;
+    }
+    if (char === "<") {
+      const second = skipContinuations(command, i + 1);
+      if (command[second] === "<") {
+        const third = skipContinuations(command, second + 1);
+        if (command[third] === "<") {
+          current += "<<<";
+          i = third;
+          wordStart = true;
+          continue;
+        }
+        return splitHeredocCommand(command);
+      }
+    }
+    current += char;
+    wordStart = /\s|[()<>]/.test(char);
+  }
+  if (quote)
+    return splitOnOperators(command);
+  const tail = current.trim();
+  if (tail)
+    out.push({ text: tail, backgrounded: false });
+  return out;
+}
+function skipContinuations(command, index) {
+  while (command[index] === "\\" && command[index + 1] === `
+`)
+    index += 2;
+  return index;
+}
+function splitHeredocCommand(command) {
+  const continuation = /(?<!\\)((?:\\\\)*)\\\n/g;
+  if (continuation.test(command) && GWS_WORD.test(command.replace(continuation, "$1") + `
+` + command)) {
+    return [{ text: command.trim(), backgrounded: false, ambiguous: true }];
+  }
+  return splitOnOperators(command).map((segment) => ({ ...segment, mayBeData: true }));
+}
+function splitOnOperators(command, lineEndings = true) {
+  const out = [];
+  const re = lineEndings ? /&&|\|\||;|\||&|\r\n|\n|\r/g : /&&|\|\||;|\||&/g;
   let last = 0;
   let match;
   while ((match = re.exec(command)) !== null) {
