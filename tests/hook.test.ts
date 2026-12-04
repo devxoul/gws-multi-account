@@ -17,6 +17,31 @@ describe('parser.findViolation', () => {
     ['unrelated var prefix', 'FOO=bar gws drive files list'],
     ['bare gws via semicolon', 'ls ; gws drive files list'],
     ['bare gws via ||', 'false || gws drive files list'],
+    ['bare gws after LF', 'true\ngws drive files list'],
+    ['bare gws after CRLF', 'true\r\ngws drive files list'],
+    ['bare gws after CR', 'true\rgws drive files list'],
+    ['bare gws after a leading continuation', '\\\ngws drive files list'],
+    ['bare gws with continued arguments', "gws drive files list \\\n--params '{}'"],
+    ['bare gws after a continued comment', '# comment \\\ngws a'],
+    ['bare gws after a continued trailing comment', 'true # c \\\ngws a'],
+    ['bare gws after a CRLF continued comment', '# comment \\\r\ngws a'],
+    [
+      'gws in a function body fails closed despite env on invocation',
+      'f() {\n  gws a\n}\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=x f',
+    ],
+    ['gws-looking heredoc body fails closed', "cat <<'EOF'\ngws drive files list\nEOF"],
+    ['bare gws after a heredoc', "cat <<'EOF'\ndata\nEOF\ngws drive files list"],
+    ['bare gws after a heredoc with an apostrophe', "cat <<'EOF'\nit's data\nEOF\ngws drive files list"],
+    ['bare gws after a tab-stripped heredoc', "cat <<-EOF\n\tit's data\n\tEOF\ngws drive files list"],
+    ['bare gws after a CRLF heredoc', "cat <<'EOF'\r\nit's data\r\nEOF\r\ngws drive files list"],
+    [
+      'heredoc data that looks like an assignment does not set the env var',
+      'cat <<\'EOF\'\n$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"\nEOF\ngws drive files list',
+    ],
+    ['bare gws after backslash-CRLF', 'true \\\r\ngws drive files list'],
+    ['bare gws after an unterminated quote', '$env:FOO = "C:\\"; gws drive files list'],
+    ['bare gws after a cmd-style hash', 'echo a #& gws drive files list'],
+    ['bare gws after a PowerShell path ending in a backslash', 'cd C:\\Users\\; gws drive files list'],
     ['bare gws.exe', 'gws.exe drive files list'],
     ['bare GWS.EXE', 'GWS.EXE drive files list'],
     ['PowerShell env var set after gws', 'gws drive files list; $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "C:\\a"'],
@@ -73,6 +98,34 @@ describe('parser.findViolation', () => {
   })
 
   test.each([
+    ['continued heredoc delimiter', 'cat <<EOF\ndata\nEO\\\nF\ngws drive files list'],
+    ['continued heredoc opener', "cat <\\\n<'EOF'\nit's data\nEOF\ngws drive files list"],
+    ['continued gws word after a heredoc', 'cat <<EOF\ndata\nEOF\ng\\\nws drive files list'],
+    ['continued comment after a heredoc', 'cat <<EOF\ndata\nEOF\n# c \\\ngws drive files list'],
+    [
+      'continued login after a continued comment after a heredoc',
+      'cat <<EOF\ndata\nEOF\n# c \\\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth \\\nlogin',
+    ],
+    [
+      'continued login after heredoc quote state and a continued comment',
+      "cat <<'EOF'\nit's data\nEOF\n# c \\\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth \\\nlogin",
+    ],
+    [
+      'continued login with a literal hash after a heredoc',
+      'cat <<EOF\ndata\nEOF\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth --name="a #b" \\\nlogin',
+    ],
+    [
+      'env-prefixed continued gws after a heredoc',
+      'cat <<EOF > /tmp/a.json\n{}\nEOF\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list \\\n--params @/tmp/a.json',
+    ],
+  ])('denies (ambiguous-heredoc): %s', (_label, cmd) => {
+    const v = findViolation(cmd)
+    expect(v).not.toBeNull()
+    expect(v!.kind).toBe('ambiguous-heredoc')
+    expect(buildDenyMessage(v!, 'test-plugin')).toContain('put each `gws` command on one line')
+  })
+
+  test.each([
     ['absolute path', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws gmail users getProfile'],
     ['quoted absolute path', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="/tmp/a" gws gmail users getProfile'],
     ['unquoted tilde (bash expands it)', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws/a@b.com gws drive files list'],
@@ -80,6 +133,22 @@ describe('parser.findViolation', () => {
     ['env + gws', 'env GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws gmail users getProfile'],
     ['mixed prefix', 'FOO=bar GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
     ['cd; then env gws', 'cd /tmp && GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
+    ['env-prefixed gws on a second line', 'true\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
+    [
+      'env-prefixed gws with continued arguments',
+      "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list \\\n--params '{}'",
+    ],
+    ['double-quoted multiline argument containing gws', 'echo "text\ngws drive files list"'],
+    ['single-quoted multiline argument containing gws', "echo 'text\ngws drive files list'"],
+    ['single-quoted literal backslash newline', "echo 'text\\\ngws drive files list'"],
+    ['heredoc data without gws', "cat <<'EOF'\ndata\nEOF"],
+    ['heredoc and continuation without gws', 'cat <<EOF\na \\\nb\nEOF\necho done'],
+    ['continued text remains an argument to its command', 'true \\\ngws drive files list'],
+    ['hash inside a word is not a comment', 'echo value#comment \\\ngws a'],
+    ['hash inside double quotes is not a comment', 'echo "# comment \\\ngws a"'],
+    ['hash inside single quotes is not a comment', "echo '# comment \\\ngws a'"],
+    ['hash after an escaped space is not a comment', 'echo a\\ #b "text\ngws drive files list"'],
+    ['here-string is not a heredoc', 'cat <<< data\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
     ['my_gws_wrapper', 'my_gws_wrapper foo'],
     ['gwsfoo', 'gwsfoo --help'],
     ['echo mentioning gws', 'echo run gws to test'],
@@ -439,12 +508,64 @@ describe('claude code hook (smoke)', () => {
     expect(out).toContain('gws-multi-account plugin')
   })
 
+  test.each([
+    ['LF', 'true\ngws x'],
+    ['CRLF', 'true\r\ngws x'],
+    ['leading continuation', '\\\ngws x'],
+    ['leading CRLF continuation', '\\\r\ngws x'],
+    ['continued comment', '# comment \\\ngws x'],
+    ['continued trailing comment', 'true # c \\\ngws x'],
+    ['continued CRLF comment', '# comment \\\r\ngws x'],
+    ['PowerShell path ending in a backslash', 'cd C:\\Users\\; gws x'],
+    [
+      'continued login with a literal hash after a heredoc',
+      'cat <<EOF\ndata\nEOF\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth --name="a #b" \\\nlogin',
+    ],
+    [
+      'continued login after heredoc quote state and a continued comment',
+      "cat <<'EOF'\nit's data\nEOF\n# c \\\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth \\\nlogin",
+    ],
+    [
+      'continued login after a continued comment after a heredoc',
+      'cat <<EOF\ndata\nEOF\n# c \\\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth \\\nlogin',
+    ],
+  ])('denies bare gws after %s', (_label, command) => {
+    const result = spawnSync('node', [hookPath], {
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
+      encoding: 'utf8',
+    })
+    expect((result.stdout ?? '').trim()).toContain('"permissionDecision":"deny"')
+  })
+
   test('allows env-prefixed gws', () => {
     const result = spawnSync('node', [hookPath], {
       input: JSON.stringify({
         tool_name: 'Bash',
         tool_input: { command: 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws x' },
       }),
+      encoding: 'utf8',
+    })
+    expect((result.stdout ?? '').trim()).toBe('')
+  })
+
+  test('allows env-prefixed gws on a second line', () => {
+    const result = spawnSync('node', [hookPath], {
+      input: JSON.stringify({
+        tool_name: 'Bash',
+        tool_input: { command: 'true\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws x' },
+      }),
+      encoding: 'utf8',
+    })
+    expect((result.stdout ?? '').trim()).toBe('')
+  })
+
+  test.each([
+    ['hash inside a word', 'echo value#comment \\\ngws x'],
+    ['hash inside double quotes', 'echo "# comment \\\ngws x"'],
+    ['hash inside single quotes', "echo '# comment \\\ngws x'"],
+  ])('allows a continued non-comment hash', (_label, command) => {
+    const result = spawnSync('node', [hookPath], {
+      input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
       encoding: 'utf8',
     })
     expect((result.stdout ?? '').trim()).toBe('')
