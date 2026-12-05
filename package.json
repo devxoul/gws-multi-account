@@ -1,6 +1,6 @@
 {
   "name": "gws-multi-account-monorepo",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Multi-account management for the Google Workspace CLI (`gws`). Monorepo shipping opencode + TypeClaw + omo npm plugins and a root Claude Code marketplace plugin.",
   "private": true,
   "homepage": "https://github.com/devxoul/gws-multi-account",
