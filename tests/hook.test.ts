@@ -187,6 +187,21 @@ describe('parser.findViolation', () => {
   ])('allows: %s', (_label, cmd) => {
     expect(findViolation(cmd)).toBeNull()
   })
+
+  test.each([
+    ['cmd quoted set', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=$HOME/.config/gws/a@b.com" && gws drive files list'],
+    ['cmd unquoted set', 'set GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a; gws drive files list'],
+    ['PowerShell assignment', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "/tmp/a"; gws drive files list'],
+  ])('denies (missing-env) in bash: %s', (_label, cmd) => {
+    expect(findViolation(cmd, 'bash')?.kind).toBe('missing-env')
+  })
+
+  test.each([
+    ['env prefix', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
+    ['env builtin', 'env GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws drive files list'],
+  ])('allows in bash: %s', (_label, cmd) => {
+    expect(findViolation(cmd, 'bash')).toBeNull()
+  })
 })
 
 describe('parser.buildDenyMessage', () => {
@@ -200,6 +215,16 @@ describe('parser.buildDenyMessage', () => {
   test('missing-env: includes offending segment', () => {
     expect(missing).toContain('gws drive files list')
   })
+  test.each([
+    ['missing-env', 'gws drive files list'],
+    ['literal-tilde', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="~/a" gws drive files list'],
+  ] as const)('%s in bash: omits the PowerShell and cmd forms bash rejects', (kind, segment) => {
+    const message = buildDenyMessage({ kind, segment }, 'test-plugin', 'bash')
+    expect(message).toContain('$HOME/.config/gws/<email>')
+    expect(message).not.toContain('$env:')
+    expect(message).not.toContain('set "')
+  })
+
   test('missing-env: suggests $HOME', () => {
     expect(missing).toContain('$HOME')
   })
@@ -366,6 +391,15 @@ describe('typeclaw plugin entry', () => {
     ).toBeUndefined()
   })
 
+  test.each([
+    ['cmd set', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a" && gws drive files list'],
+    ['PowerShell assignment', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "/tmp/a"; gws drive files list'],
+  ])('denies gws after a %s, which does not export the var in bash', (_label, command) => {
+    const r = evaluateToolBefore({ tool: 'bash', args: { command } })
+    expect((r as { block: boolean }).block).toBe(true)
+    expect((r as { reason: string }).reason).not.toContain('set "')
+  })
+
   test('ignores non-bash tools', () => {
     expect(evaluateToolBefore({ tool: 'read', args: { command: 'gws x' } })).toBeUndefined()
   })
@@ -385,6 +419,13 @@ describe('omo extension entry', () => {
     expect(typeof handler).toBe('function')
     const r = await handler!({ toolName: 'bash', input: { command: 'gws drive files list' } })
     expect((r as { block: boolean }).block).toBe(true)
+  })
+
+  test.each([
+    ['cmd set', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a" && gws drive files list'],
+    ['PowerShell assignment', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "/tmp/a"; gws drive files list'],
+  ])('allows gws after a %s, since a configured shell may be PowerShell or cmd', (_label, command) => {
+    expect(evaluateToolCall({ toolName: 'bash', input: { command } })).toBeUndefined()
   })
 
   test('denies bare gws with reason', () => {
@@ -517,6 +558,8 @@ describe('claude code hook (smoke)', () => {
     ['continued trailing comment', 'true # c \\\ngws x'],
     ['continued CRLF comment', '# comment \\\r\ngws x'],
     ['PowerShell path ending in a backslash', 'cd C:\\Users\\; gws x'],
+    ['cmd set, which does not export the var in bash', 'set "GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a" && gws x'],
+    ['PowerShell assignment', '$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "/tmp/a"; gws x'],
     [
       'continued login with a literal hash after a heredoc',
       'cat <<EOF\ndata\nEOF\nGOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/a gws auth --name="a #b" \\\nlogin',

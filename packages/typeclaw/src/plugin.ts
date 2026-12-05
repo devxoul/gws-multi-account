@@ -38,10 +38,11 @@ export function evaluateToolBefore(event: ToolBeforeEvent): ToolBeforeResult {
   const command = event.args?.command
   if (typeof command !== 'string' || !command) return
 
-  const violation = findViolation(command)
+  // TypeClaw's bash tool always runs `bash -c`.
+  const violation = findViolation(command, 'bash')
   if (!violation) return
 
-  return { block: true, reason: buildDenyMessage(violation, PLUGIN_NAME) }
+  return { block: true, reason: buildDenyMessage(violation, PLUGIN_NAME, 'bash') }
 }
 
 // Published layout: dist/plugin.js → ../skills/gws-multi-account/SKILL.md. We hand
