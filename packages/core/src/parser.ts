@@ -36,16 +36,27 @@ export interface Violation {
   segment: string
 }
 
-// The command runs in a shell this hook can't identify (Bash, PowerShell or
-// cmd), and the scanner is not a full parser. Besides the Bash-aware scan,
-// check the plain split on control operators that ignores quotes and escapes:
-// it keeps PowerShell and cmd boundaries that Bash escaping would hide (e.g.
+// `bash` is for hosts whose tool always runs Bash (Git Bash on Windows).
+// `unknown` is for hosts whose tool may run Bash, PowerShell or cmd.
+export type Shell = 'bash' | 'unknown'
+
+// The scanner is not a full parser. Besides the Bash-aware scan, check the
+// plain split on control operators that ignores quotes and escapes: it keeps
+// PowerShell and cmd boundaries that Bash escaping would hide (e.g.
 // `cd C:\dir\; gws ...`). A command passes only when both readings allow it.
-export function findViolation(command: string): Violation | null {
-  return checkSegments(splitSegments(command)) ?? checkSegments(splitOnOperators(command, false))
+// PowerShell `$env:` and cmd `set` assignments only count when the shell may
+// be PowerShell or cmd: in Bash, `set "VAR=..."` sets positional parameters
+// and `$env:VAR = ...` is not an assignment, so `gws` would run on the
+// default account.
+export function findViolation(command: string, shell: Shell = 'unknown'): Violation | null {
+  const windowsSyntax = shell === 'unknown'
+  return (
+    checkSegments(splitSegments(command), windowsSyntax) ??
+    checkSegments(splitOnOperators(command, false), windowsSyntax)
+  )
 }
 
-function checkSegments(segments: Segment[]): Violation | null {
+function checkSegments(segments: Segment[], windowsSyntax: boolean): Violation | null {
   let windowsEnvSet = false
   let windowsTildeValue = false
   // In cmd, `&` runs the next command after the previous one finishes; it
@@ -53,7 +64,7 @@ function checkSegments(segments: Segment[]): Violation | null {
   let cmdDialect = false
   for (const { text, backgrounded, mayBeData, ambiguous } of segments) {
     if (ambiguous) return { kind: 'ambiguous-heredoc', segment: text }
-    const assignment = windowsEnvAssignment(text)
+    const assignment = windowsSyntax ? windowsEnvAssignment(text) : null
     if (assignment) {
       if (mayBeData) continue
       windowsEnvSet = !WINDOWS_CLEARED_VALUE.test(assignment.value)
@@ -108,7 +119,7 @@ function checkSegments(segments: Segment[]): Violation | null {
   return null
 }
 
-export function buildDenyMessage(violation: Violation, pluginName: string): string {
+export function buildDenyMessage(violation: Violation, pluginName: string, shell: Shell = 'unknown'): string {
   const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`
 
   if (violation.kind === 'ambiguous-heredoc') {
@@ -124,8 +135,10 @@ export function buildDenyMessage(violation: Violation, pluginName: string): stri
     return (
       `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` +
       `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` +
-      `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` +
-      `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. ` +
+      (shell === 'bash'
+        ? `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\`. `
+        : `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` +
+          `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. `) +
       tail
     )
   }
@@ -144,8 +157,18 @@ export function buildDenyMessage(violation: Violation, pluginName: string): stri
     )
   }
 
+  const prefix = `Bare \`gws\` blocked by ${pluginName}. `
+  // Bash rejects the PowerShell and cmd forms, so don't suggest them there.
+  if (shell === 'bash') {
+    return (
+      prefix +
+      `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation. ` +
+      `Fix: prefix the command with the env var (\`${ENV_VAR}="$HOME/.config/gws/<email>" gws ...\`). ` +
+      tail
+    )
+  }
   return (
-    `Bare \`gws\` blocked by ${pluginName}. ` +
+    prefix +
     `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` +
     `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` +
     `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` +

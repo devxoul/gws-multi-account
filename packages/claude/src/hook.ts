@@ -27,7 +27,7 @@ function emitDeny(violation: Violation): void {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: buildDenyMessage(violation, PLUGIN_NAME),
+        permissionDecisionReason: buildDenyMessage(violation, PLUGIN_NAME, 'bash'),
       },
     })}\n`,
   )
@@ -44,7 +44,8 @@ async function main(): Promise<void> {
     process.exit(0)
   }
 
-  const violation = findViolation(command)
+  // Claude Code's Bash tool always runs Bash (Git Bash on Windows).
+  const violation = findViolation(command, 'bash')
   if (violation) emitDeny(violation)
   process.exit(0)
 }

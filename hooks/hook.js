@@ -13,17 +13,18 @@ var CMD_ENV_ASSIGNMENT = new RegExp(`^set\\s+"?${ENV_VAR}=(.*)$`, "i");
 var WINDOWS_TILDE = /^["']?~([/\\"']|$)/;
 var WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i;
 var QUOTED_TILDE = /^["']~(\/|["']|$)/;
-function findViolation(command) {
-  return checkSegments(splitSegments(command)) ?? checkSegments(splitOnOperators(command, false));
+function findViolation(command, shell = "unknown") {
+  const windowsSyntax = shell === "unknown";
+  return checkSegments(splitSegments(command), windowsSyntax) ?? checkSegments(splitOnOperators(command, false), windowsSyntax);
 }
-function checkSegments(segments) {
+function checkSegments(segments, windowsSyntax) {
   let windowsEnvSet = false;
   let windowsTildeValue = false;
   let cmdDialect = false;
   for (const { text, backgrounded, mayBeData, ambiguous } of segments) {
     if (ambiguous)
       return { kind: "ambiguous-heredoc", segment: text };
-    const assignment = windowsEnvAssignment(text);
+    const assignment = windowsSyntax ? windowsEnvAssignment(text) : null;
     if (assignment) {
       if (mayBeData)
         continue;
@@ -69,18 +70,22 @@ function checkSegments(segments) {
   }
   return null;
 }
-function buildDenyMessage(violation, pluginName) {
+function buildDenyMessage(violation, pluginName, shell = "unknown") {
   const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`;
   if (violation.kind === "ambiguous-heredoc") {
     return `\`gws\` in a command with both a heredoc and a backslash line continuation blocked by ${pluginName}. ` + `The hook can't tell where the heredoc ends or which line continuations apply, so it can't verify the \`gws\` invocation. ` + `Fix: put each \`gws\` command on one line, or run it in a separate command from the heredoc. ` + tail;
   }
   if (violation.kind === "literal-tilde") {
-    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. ` + tail;
+    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + (shell === "bash" ? `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\`. ` : `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. `) + tail;
   }
   if (violation.kind === "foreground-auth-login") {
     return `Foreground \`gws auth login\` blocked by ${pluginName}. ` + `\`gws auth login\` is an interactive OAuth flow that starts a localhost callback server; ` + `the agent shell's ~60s command timeout will kill it mid-flow and strand the user with a dead URL. ` + `Fix: background-spawn it and poll \`gws auth status\`. ` + `Follow the flow in \`skills/gws-multi-account/references/auth-login.md\` ` + `(tl;dr: \`${ENV_VAR}=... nohup gws auth login --full > /tmp/gws-auth/<email>.log 2>&1 & disown\`, ` + `then \`grep -oE 'https://accounts\\.google\\.com/o/oauth2/\\S+' /tmp/gws-auth/<email>.log\` to share the URL; ` + `on PowerShell, use the reference's \`Start-Process\` variant). ` + tail;
   }
-  return `Bare \`gws\` blocked by ${pluginName}. ` + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` + `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` + `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` + tail;
+  const prefix = `Bare \`gws\` blocked by ${pluginName}. `;
+  if (shell === "bash") {
+    return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation. ` + `Fix: prefix the command with the env var (\`${ENV_VAR}="$HOME/.config/gws/<email>" gws ...\`). ` + tail;
+  }
+  return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` + `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` + `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` + tail;
 }
 function splitSegments(command) {
   const out = [];
@@ -248,7 +253,7 @@ function emitDeny(violation) {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
-      permissionDecisionReason: buildDenyMessage(violation, PLUGIN_NAME)
+      permissionDecisionReason: buildDenyMessage(violation, PLUGIN_NAME, "bash")
     }
   })}
 `);
@@ -263,7 +268,7 @@ async function main() {
   if (payload.tool_name !== "Bash" || typeof command !== "string" || !command) {
     process.exit(0);
   }
-  const violation = findViolation(command);
+  const violation = findViolation(command, "bash");
   if (violation)
     emitDeny(violation);
   process.exit(0);
