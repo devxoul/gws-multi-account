@@ -13,11 +13,12 @@ var CMD_ENV_ASSIGNMENT = new RegExp(`^set\\s+"?${ENV_VAR}=(.*)$`, "i");
 var WINDOWS_TILDE = /^["']?~([/\\"']|$)/;
 var WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i;
 var QUOTED_TILDE = /^["']~(\/|["']|$)/;
-function findViolation(command, shell = "unknown") {
+var HOME_CONFIG_ROOT = /^["']?(\$HOME|\$\{HOME\}|~)["']?\/\.config\/gws(\/|["']|$)/;
+function findViolation(command, shell = "unknown", configHome) {
   const windowsSyntax = shell === "unknown";
-  return checkSegments(splitSegments(command), windowsSyntax) ?? checkSegments(splitOnOperators(command, false), windowsSyntax);
+  return checkSegments(splitSegments(command), windowsSyntax, configHome) ?? checkSegments(splitOnOperators(command, false), windowsSyntax, configHome);
 }
-function checkSegments(segments, windowsSyntax) {
+function checkSegments(segments, windowsSyntax, configHome) {
   let windowsEnvSet = false;
   let windowsTildeValue = false;
   let cmdDialect = false;
@@ -39,6 +40,7 @@ function checkSegments(segments, windowsSyntax) {
     const tokens = text.split(/\s+/);
     let hasEnv = windowsEnvSet;
     let quotedTildeValue = windowsTildeValue;
+    let homeConfigValue = false;
     let cmdWord = null;
     let cmdIndex = -1;
     for (let i = 0;i < tokens.length; i += 1) {
@@ -50,6 +52,7 @@ function checkSegments(segments, windowsSyntax) {
         const value = tok.slice(ENV_VAR.length + 1);
         if (QUOTED_TILDE.test(value))
           quotedTildeValue = true;
+        homeConfigValue = configHome !== undefined && HOME_CONFIG_ROOT.test(value);
         continue;
       }
       if (ENV_ASSIGNMENT.test(tok))
@@ -67,25 +70,31 @@ function checkSegments(segments, windowsSyntax) {
       return { kind: "missing-env", segment: text };
     if (quotedTildeValue)
       return { kind: "literal-tilde", segment: text };
+    if (homeConfigValue)
+      return { kind: "wrong-config-home", segment: text };
   }
   return null;
 }
-function buildDenyMessage(violation, pluginName, shell = "unknown") {
-  const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`;
+function buildDenyMessage(violation, pluginName, shell = "unknown", configHome) {
+  const root = configHome ?? "$HOME/.config/gws";
+  const tail = `Offending segment: \`${violation.segment}\`. See \`${configHome ?? "~/.config/gws"}/accounts.json\` for configured accounts.`;
+  if (violation.kind === "wrong-config-home") {
+    return `\`$HOME/.config/gws\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `gws accounts here live in \`${root}\`, not under the shell's \`$HOME\`, so \`gws\` would find no credentials and report the account as unauthenticated. ` + `Fix: use \`${ENV_VAR}="${root}/<email>"\`. ` + tail;
+  }
   if (violation.kind === "ambiguous-heredoc") {
     return `\`gws\` in a command with both a heredoc and a backslash line continuation blocked by ${pluginName}. ` + `The hook can't tell where the heredoc ends or which line continuations apply, so it can't verify the \`gws\` invocation. ` + `Fix: put each \`gws\` command on one line, or run it in a separate command from the heredoc. ` + tail;
   }
   if (violation.kind === "literal-tilde") {
-    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + (shell === "bash" ? `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\`. ` : `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. `) + tail;
+    return `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` + `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` + (shell === "bash" ? `Fix: use \`${ENV_VAR}="${root}/<email>"\`. ` : `Fix: use \`${ENV_VAR}="${root}/<email>"\` on POSIX, ` + `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. `) + tail;
   }
   if (violation.kind === "foreground-auth-login") {
     return `Foreground \`gws auth login\` blocked by ${pluginName}. ` + `\`gws auth login\` is an interactive OAuth flow that starts a localhost callback server; ` + `the agent shell's ~60s command timeout will kill it mid-flow and strand the user with a dead URL. ` + `Fix: background-spawn it and poll \`gws auth status\`. ` + `Follow the flow in \`skills/gws-multi-account/references/auth-login.md\` ` + `(tl;dr: \`${ENV_VAR}=... nohup gws auth login --full > /tmp/gws-auth/<email>.log 2>&1 & disown\`, ` + `then \`grep -oE 'https://accounts\\.google\\.com/o/oauth2/\\S+' /tmp/gws-auth/<email>.log\` to share the URL; ` + `on PowerShell, use the reference's \`Start-Process\` variant). ` + tail;
   }
   const prefix = `Bare \`gws\` blocked by ${pluginName}. `;
   if (shell === "bash") {
-    return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation. ` + `Fix: prefix the command with the env var (\`${ENV_VAR}="$HOME/.config/gws/<email>" gws ...\`). ` + tail;
+    return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="${root}/<email>"\` on every invocation. ` + `Fix: prefix the command with the env var (\`${ENV_VAR}="${root}/<email>" gws ...\`). ` + tail;
   }
-  return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` + `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` + `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` + tail;
+  return prefix + `The gws-multi-account layout requires \`${ENV_VAR}="${root}/<email>"\` on every invocation ` + `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` + `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` + `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` + `cmd: \`set "${ENV_VAR}=%USERPROFILE%\\.config\\gws\\<email>" && gws ...\`). ` + tail;
 }
 function splitSegments(command) {
   const out = [];

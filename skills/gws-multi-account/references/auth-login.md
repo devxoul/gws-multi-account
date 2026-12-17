@@ -2,6 +2,8 @@
 
 > Reference for the [gws-multi-account](../SKILL.md) skill. Read that first for the account-layout contract.
 
+> **TypeClaw container.** When `/agent/workspace/.config/gws` exists (a TypeClaw agent container), that is the account root, not `~/.config/gws`; everywhere else, keep the default. In the container, replace `~/.config/gws` and `$HOME/.config/gws` with `/agent/workspace/.config/gws` in every command and path below, including the registry (`accounts.json`) and the troubleshooting checks.
+
 Log a user into a Google Workspace account **without blocking on the agent's interactive-command timeout**. Background-spawn `gws auth login`, extract the OAuth URL from its log, and poll `gws auth status` for completion — never run `gws auth login` in the foreground.
 
 ## Why not call `gws auth login` directly

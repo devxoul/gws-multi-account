@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 
@@ -202,6 +202,27 @@ describe('parser.findViolation', () => {
   ])('allows in bash: %s', (_label, cmd) => {
     expect(findViolation(cmd, 'bash')).toBeNull()
   })
+
+  const configHome = '/agent/workspace/.config/gws'
+  test.each([
+    ['$HOME', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/a@b.com" gws drive files list'],
+    ['${HOME}', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=${HOME}/.config/gws/a@b.com gws drive files list'],
+    ['unquoted ~', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws/a@b.com gws drive files list'],
+    ['quoted "$HOME"', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME"/.config/gws/a@b.com gws drive files list'],
+    ['quoted "${HOME}"', 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${HOME}"/.config/gws/a@b.com gws drive files list'],
+  ])('with a config home, denies a %s value', (_label, cmd) => {
+    expect(findViolation(cmd, 'bash', configHome)?.kind).toBe('wrong-config-home')
+  })
+
+  test('with a config home, allows the config home value', () => {
+    const cmd = `GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${configHome}/a@b.com" gws drive files list`
+    expect(findViolation(cmd, 'bash', configHome)).toBeNull()
+  })
+
+  test('without a config home, allows a $HOME value', () => {
+    const cmd = 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/a@b.com" gws drive files list'
+    expect(findViolation(cmd, 'bash')).toBeNull()
+  })
 })
 
 describe('parser.buildDenyMessage', () => {
@@ -255,6 +276,21 @@ describe('parser.buildDenyMessage', () => {
   test('foreground-auth-login: suggests background spawn', () => {
     expect(authLogin).toContain('nohup')
   })
+
+  test.each(['missing-env', 'literal-tilde', 'wrong-config-home'] as const)(
+    '%s with a config home: points at the config home, not $HOME',
+    (kind) => {
+      const message = buildDenyMessage(
+        { kind, segment: 'gws x' },
+        'test-plugin',
+        'bash',
+        '/agent/workspace/.config/gws',
+      )
+      expect(message).toContain('GOOGLE_WORKSPACE_CLI_CONFIG_DIR="/agent/workspace/.config/gws/<email>"')
+      expect(message).toContain('/agent/workspace/.config/gws/accounts.json')
+      expect(message).not.toContain('="$HOME/.config/gws')
+    },
+  )
 })
 
 describe('opencode plugin entry', () => {
@@ -398,6 +434,41 @@ describe('typeclaw plugin entry', () => {
     const r = evaluateToolBefore({ tool: 'bash', args: { command } })
     expect((r as { block: boolean }).block).toBe(true)
     expect((r as { reason: string }).reason).not.toContain('set "')
+  })
+
+  describe('with GWS_CONFIG_HOME set by the TypeClaw container', () => {
+    const configHome = '/agent/workspace/.config/gws'
+    const previous = process.env.GWS_CONFIG_HOME
+    beforeEach(() => {
+      process.env.GWS_CONFIG_HOME = configHome
+    })
+    afterEach(() => {
+      if (previous === undefined) delete process.env.GWS_CONFIG_HOME
+      else process.env.GWS_CONFIG_HOME = previous
+    })
+
+    test('denies bare gws and names the config home', () => {
+      const r = evaluateToolBefore({ tool: 'bash', args: { command: 'gws gmail users messages list' } })
+      expect((r as { reason: string }).reason).toContain(`GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${configHome}/<email>"`)
+    })
+
+    test('denies a $HOME/.config/gws value, which is empty in agent bash', () => {
+      const r = evaluateToolBefore({
+        tool: 'bash',
+        args: { command: 'GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/a@b.com" gws drive files list' },
+      })
+      expect((r as { block: boolean }).block).toBe(true)
+      expect((r as { reason: string }).reason).toContain(configHome)
+    })
+
+    test('allows the config home value', () => {
+      expect(
+        evaluateToolBefore({
+          tool: 'bash',
+          args: { command: `GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${configHome}/a@b.com" gws drive files list` },
+        }),
+      ).toBeUndefined()
+    })
   })
 
   test('ignores non-bash tools', () => {
