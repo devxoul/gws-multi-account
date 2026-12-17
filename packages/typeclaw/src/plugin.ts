@@ -38,11 +38,16 @@ export function evaluateToolBefore(event: ToolBeforeEvent): ToolBeforeResult {
   const command = event.args?.command
   if (typeof command !== 'string' || !command) return
 
+  // The TypeClaw container keeps gws accounts in the agent workspace and names
+  // that root in GWS_CONFIG_HOME, while model bash runs with a scratch $HOME.
+  // The hook runs in the runtime process, which still has the variable.
+  const configHome = process.env.GWS_CONFIG_HOME || undefined
+
   // TypeClaw's bash tool always runs `bash -c`.
-  const violation = findViolation(command, 'bash')
+  const violation = findViolation(command, 'bash', configHome)
   if (!violation) return
 
-  return { block: true, reason: buildDenyMessage(violation, PLUGIN_NAME, 'bash') }
+  return { block: true, reason: buildDenyMessage(violation, PLUGIN_NAME, 'bash', configHome) }
 }
 
 // Published layout: dist/plugin.js → ../skills/gws-multi-account/SKILL.md. We hand

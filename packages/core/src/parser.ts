@@ -29,7 +29,15 @@ const WINDOWS_CLEARED_VALUE = /^(["']{0,2}|\$null)\s*(<#.*#>|#.*)?$/i
 // `"~"`, `"~/..."`, `'~'`, `'~/...'`.
 const QUOTED_TILDE = /^["']~(\/|["']|$)/
 
-export type ViolationKind = 'missing-env' | 'literal-tilde' | 'foreground-auth-login' | 'ambiguous-heredoc'
+// The default `$HOME/.config/gws` root, spelled any way Bash expands to it.
+const HOME_CONFIG_ROOT = /^["']?(\$HOME|\$\{HOME\}|~)["']?\/\.config\/gws(\/|["']|$)/
+
+export type ViolationKind =
+  | 'missing-env'
+  | 'literal-tilde'
+  | 'wrong-config-home'
+  | 'foreground-auth-login'
+  | 'ambiguous-heredoc'
 
 export interface Violation {
   kind: ViolationKind
@@ -48,15 +56,20 @@ export type Shell = 'bash' | 'unknown'
 // be PowerShell or cmd: in Bash, `set "VAR=..."` sets positional parameters
 // and `$env:VAR = ...` is not an assignment, so `gws` would run on the
 // default account.
-export function findViolation(command: string, shell: Shell = 'unknown'): Violation | null {
+//
+// `configHome` is set by hosts whose accounts live outside `$HOME/.config/gws`
+// (TypeClaw keeps them in the agent workspace and gives bash a scratch
+// `$HOME`). There, a `$HOME/.config/gws` value names an empty directory and
+// `gws` would report a working account as unauthenticated, so it is denied.
+export function findViolation(command: string, shell: Shell = 'unknown', configHome?: string): Violation | null {
   const windowsSyntax = shell === 'unknown'
   return (
-    checkSegments(splitSegments(command), windowsSyntax) ??
-    checkSegments(splitOnOperators(command, false), windowsSyntax)
+    checkSegments(splitSegments(command), windowsSyntax, configHome) ??
+    checkSegments(splitOnOperators(command, false), windowsSyntax, configHome)
   )
 }
 
-function checkSegments(segments: Segment[], windowsSyntax: boolean): Violation | null {
+function checkSegments(segments: Segment[], windowsSyntax: boolean, configHome?: string): Violation | null {
   let windowsEnvSet = false
   let windowsTildeValue = false
   // In cmd, `&` runs the next command after the previous one finishes; it
@@ -82,6 +95,7 @@ function checkSegments(segments: Segment[], windowsSyntax: boolean): Violation |
     const tokens = text.split(/\s+/)
     let hasEnv = windowsEnvSet
     let quotedTildeValue = windowsTildeValue
+    let homeConfigValue = false
     let cmdWord: string | null = null
     let cmdIndex = -1
 
@@ -92,6 +106,7 @@ function checkSegments(segments: Segment[], windowsSyntax: boolean): Violation |
         hasEnv = true
         const value = tok.slice(ENV_VAR.length + 1)
         if (QUOTED_TILDE.test(value)) quotedTildeValue = true
+        homeConfigValue = configHome !== undefined && HOME_CONFIG_ROOT.test(value)
         continue
       }
       if (ENV_ASSIGNMENT.test(tok)) continue
@@ -115,12 +130,28 @@ function checkSegments(segments: Segment[], windowsSyntax: boolean): Violation |
 
     if (!hasEnv) return { kind: 'missing-env', segment: text }
     if (quotedTildeValue) return { kind: 'literal-tilde', segment: text }
+    if (homeConfigValue) return { kind: 'wrong-config-home', segment: text }
   }
   return null
 }
 
-export function buildDenyMessage(violation: Violation, pluginName: string, shell: Shell = 'unknown'): string {
-  const tail = `Offending segment: \`${violation.segment}\`. See \`~/.config/gws/accounts.json\` for configured accounts.`
+export function buildDenyMessage(
+  violation: Violation,
+  pluginName: string,
+  shell: Shell = 'unknown',
+  configHome?: string,
+): string {
+  const root = configHome ?? '$HOME/.config/gws'
+  const tail = `Offending segment: \`${violation.segment}\`. See \`${configHome ?? '~/.config/gws'}/accounts.json\` for configured accounts.`
+
+  if (violation.kind === 'wrong-config-home') {
+    return (
+      `\`$HOME/.config/gws\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` +
+      `gws accounts here live in \`${root}\`, not under the shell's \`$HOME\`, so \`gws\` would find no credentials and report the account as unauthenticated. ` +
+      `Fix: use \`${ENV_VAR}="${root}/<email>"\`. ` +
+      tail
+    )
+  }
 
   if (violation.kind === 'ambiguous-heredoc') {
     return (
@@ -136,8 +167,8 @@ export function buildDenyMessage(violation: Violation, pluginName: string, shell
       `Quoted literal \`~\` in \`${ENV_VAR}\` blocked by ${pluginName}. ` +
       `Bash does not expand \`~\` inside quoted values (PowerShell and cmd never expand it), so \`gws\` will create a stray \`~/\` directory under the working directory. ` +
       (shell === 'bash'
-        ? `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\`. `
-        : `Fix: use \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on POSIX, ` +
+        ? `Fix: use \`${ENV_VAR}="${root}/<email>"\`. `
+        : `Fix: use \`${ENV_VAR}="${root}/<email>"\` on POSIX, ` +
           `\`$env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE\\.config\\gws\\<email>"\` on PowerShell. `) +
       tail
     )
@@ -162,14 +193,14 @@ export function buildDenyMessage(violation: Violation, pluginName: string, shell
   if (shell === 'bash') {
     return (
       prefix +
-      `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation. ` +
-      `Fix: prefix the command with the env var (\`${ENV_VAR}="$HOME/.config/gws/<email>" gws ...\`). ` +
+      `The gws-multi-account layout requires \`${ENV_VAR}="${root}/<email>"\` on every invocation. ` +
+      `Fix: prefix the command with the env var (\`${ENV_VAR}="${root}/<email>" gws ...\`). ` +
       tail
     )
   }
   return (
     prefix +
-    `The gws-multi-account layout requires \`${ENV_VAR}="$HOME/.config/gws/<email>"\` on every invocation ` +
+    `The gws-multi-account layout requires \`${ENV_VAR}="${root}/<email>"\` on every invocation ` +
     `(on Windows: \`%USERPROFILE%\\.config\\gws\\<email>\`). ` +
     `Fix: prefix the command with the env var, or on Windows set it in the same command before \`gws\` ` +
     `(PowerShell: \`$env:${ENV_VAR} = "$env:USERPROFILE\\.config\\gws\\<email>"; gws ...\`, ` +
